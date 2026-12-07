@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Extrai trechos candidatos (formiga + microrganismo) de artigos do BioC-PMC via API.
+"""Extrai trechos candidatos (formiga + microrganismo) de artigos do BioC-PMC.
 
 Fluxo:
-1. Obtém PMCIDs: de um arquivo (--pmcids) e/ou de uma busca no Europe PMC (--europepmc-query).
-2. Baixa cada artigo em BioC JSON (API do NCBI) e guarda em cache (--cache-dir).
-3. Divide em frases, roda Regex e (opcionalmente) TaxoNERD, monta janelas de N frases e
+1. Obtém PMCIDs: de um arquivo (--pmcids), de uma busca no Europe PMC (--europepmc-query),
+   ou diretamente dos arquivos já salvos em cache (--cache-dir) caso nenhuma fonte seja passada.
+2. Carrega cada artigo em BioC JSON do cache local (ou baixa da API do NCBI se ausente).
+3. Filtra apenas as seções permitidas (Abstract, Discussão e Conclusão).
+4. Divide em frases, roda Regex e (opcionalmente) TaxoNERD, monta janelas de N frases e
    mantém as que citam formiga E microrganismo (ou múltiplos táxons relevantes).
-4. Grava JSONL de candidatos SEM triplas (para anotação). NÃO passe este arquivo ao
-     make_splits.py antes de anotar: sem o campo 'triples' ele não é um dataset de treino.
+5. Grava JSONL de candidatos SEM triplas (para anotação). NÃO passe este arquivo ao
+   make_splits.py antes de anotar: sem o campo 'triples' ele não é um dataset de treino.
 
-Uso:
-  python extract_candidates.py --europepmc-query default --max-articles 300 \
-      --exclude-pmcids data/globi_pmcids.txt --output data/interim/candidates.jsonl \
-      --use-taxonerd --taxonerd-model en_core_eco_md
+Uso (reprocessando apenas o cache local):
+  .venv-taxonerd/bin/python scripts/experiments/extract_candidates.py \
+      --cache-dir data/interim/bioc_cache \
+      --exclude-pmcids data/globi_pmcids.txt \
+      --output data/interim/candidates.jsonl \
+      --use-taxonerd --taxonerd-model en_ner_eco_md
 """
 import argparse
 import json
@@ -46,20 +50,21 @@ Tolypocladium Lecanicillium Fusarium Penicillium Cladosporium Rhizopus Mucor Lab
 Herpomyces Eurotiales Chaetothyriales Capnodiales""".split()
 
 ANT_WORDS = r"\b(?:formicidae|formicids?|ants?)\b"
-SKIP_SECTIONS = {"REF", "SUPPL", "AUTH_CONT", "COMP_INT", "ACK_FUND", "FIG", "TABLE", "APPENDIX", "INTRO", "ABSTRACT", "REFERENCES"}
+
+# Mantém exclusivamente Abstract, Discussão e Conclusão (incluindo variações do padrão BioC)
+ALLOWED_SECTIONS = {"ABSTRACT", "DISCUSS", "DISCUSSION", "CONCL", "CONCLUSION"}
 SKIP_TYPES = {"ref", "table", "table_caption", "table_footnote", "footnote", "front", "title"}
+
 NO_SPLIT_AFTER = re.compile(r"(?:\b[A-Z]|\bet al|\bsp|\bspp|\bvar|\bsubsp|\bFig|\bfig|\bcf|\bno|\bvs)\.$")
 
 
-def load_taxonerd(model_name="en_core_eco_md"):
+def load_taxonerd(model_name="en_ner_eco_md"):
     """Carrega o modelo TaxoNERD sob demanda."""
     try:
         from taxonerd import TaxoNERD
     except ImportError:
         sys.exit(
-            "Erro: TaxoNERD não instalado. Instale com:\n"
-            "  pip install taxonerd\n"
-            "  pip install https://github.com/nleguillarme/taxonerd/releases/download/v1.5.4/en_core_eco_md-1.0.0.tar.gz"
+            "Erro: TaxoNERD não instalado. Rode usando o ambiente .venv-taxonerd."
         )
     print(f"Carregando modelo TaxoNERD ({model_name})...", file=sys.stderr)
     ner = TaxoNERD(prefer_gpu=False)
@@ -169,7 +174,7 @@ def get_article(pmcid, cache_dir):
 
 
 def passages(data):
-    """Aceita lista de coleções ou uma coleção; devolve (section, type, text)."""
+    """Aceita lista de coleções ou uma coleção; devolve (section, type, text) apenas das seções permitidas."""
     colls = data if isinstance(data, list) else [data]
     for c in colls:
         for d in c.get("documents", []):
@@ -177,7 +182,7 @@ def passages(data):
                 inf = p.get("infons", {})
                 sec = str(inf.get("section_type", "")).upper()
                 typ = str(inf.get("type", "")).lower()
-                if sec in SKIP_SECTIONS or typ in SKIP_TYPES or not p.get("text"):
+                if sec not in ALLOWED_SECTIONS or typ in SKIP_TYPES or not p.get("text"):
                     continue
                 yield sec, typ, p["text"]
 
@@ -198,8 +203,8 @@ def main():
     ap.add_argument("--microbe-terms", help="arquivo com termos de microrganismos (um por linha)")
     ap.add_argument("--use-taxonerd", action="store_true",
                     help="usa TaxoNERD para ampliar detecção de táxons além do Regex")
-    ap.add_argument("--taxonerd-model", default="en_core_eco_md",
-                    help="modelo spaCy do TaxoNERD (default: en_core_eco_md)")
+    ap.add_argument("--taxonerd-model", default="en_ner_eco_md",
+                    help="modelo spaCy do TaxoNERD (default: en_ner_eco_md)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -208,12 +213,16 @@ def main():
         ids += [l.strip() for l in args.pmcids.read_text().splitlines() if l.strip()]
     if args.europepmc_query:
         ids += search_europepmc(args.europepmc_query, args.max_articles)
+    # Se nenhuma fonte externa for passada, lê diretamente os artigos já salvos no cache local
+    if not ids and args.cache_dir.exists():
+        ids = [p.stem for p in sorted(args.cache_dir.glob("PMC*.json"))]
+
     ids = list(dict.fromkeys(i if i.startswith("PMC") else f"PMC{i}" for i in ids))
-    if args.exclude_pmcids:
+    if args.exclude_pmcids and args.exclude_pmcids.exists():
         ex = {l.strip() for l in args.exclude_pmcids.read_text().splitlines() if l.strip()}
         ids = [i for i in ids if i not in ex]
     if not ids:
-        sys.exit("Nenhum PMCID. Use --pmcids e/ou --europepmc-query.")
+        sys.exit("Nenhum PMCID encontrado. Verifique --cache-dir, --pmcids ou --europepmc-query.")
 
     args.cache_dir.mkdir(parents=True, exist_ok=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -244,7 +253,7 @@ def main():
                 if not sents:
                     continue
 
-                # Extrai entidades do TaxoNERD em lote por parágrafo (muito mais rápido)
+                # Extrai entidades do TaxoNERD em lote por parágrafo
                 sent_taxa = [set() for _ in sents]
                 if nlp is not None:
                     for idx, doc in enumerate(nlp.pipe(sents, batch_size=32)):
@@ -268,9 +277,6 @@ def main():
                         for t_set in sent_taxa[i:i + args.window]:
                             taxa |= t_set
 
-                    # Regra de seleção:
-                    # 1. Match clássico (Regex de formiga + Regex de microrganismo)
-                    # 2. Match híbrido (Formiga + táxon desconhecido do TaxoNERD, ou Microrganismo + táxon do TaxoNERD)
                     classic_match = bool(ants and mics)
                     hybrid_match = bool(
                         nlp is not None
